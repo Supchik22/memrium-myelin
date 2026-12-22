@@ -134,6 +134,35 @@ pub fn link_path(rel: &str) -> String {
     }).collect()
 }
 
+/// The ending of a note made to be given to somebody: the same Markdown, but its own type of file, so the system opens
+/// it in Myelin (`text/x-myelin-note`, see `session/myelin-mime.xml`).
+pub const SHARE_EXT: &str = "myelmd";
+
+/// A file that is a note to give away.
+pub fn is_shared(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case(SHARE_EXT))
+}
+
+/// Where the copies made for a drag are put (the runtime folder: they go with the session), emptied of old ones.
+pub fn drag_dir() -> PathBuf {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("memrium-myelin-share");
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() > 3600);
+            if old {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+    dir
+}
+
+/// Where a note to give away is put: the downloads folder, else home.
+fn share_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
+    std::env::var_os("XDG_DOWNLOAD_DIR").map(PathBuf::from).filter(|d| d.is_dir()).or_else(|| Some(memrium_core::userdirs::path(memrium_core::userdirs::Dir::Download)).filter(|d| d.is_dir())).unwrap_or(home)
+}
+
 fn is_note(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown") || e.eq_ignore_ascii_case("txt"))
 }
@@ -264,6 +293,101 @@ impl Store {
         }
         out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         out
+    }
+
+    /// A copy of a note as a file to give away (`Title.myelmd`, in the downloads folder); returns where it is.
+    pub fn export(&self, note: &Path) -> std::io::Result<PathBuf> {
+        Self::export_to(note, &share_dir())
+    }
+
+    /// The same into a folder of your choice (a drag takes it to a folder that is cleaned out).
+    pub fn export_to(note: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+        let stem = note.file_stem().map_or("Note".to_string(), |s| s.to_string_lossy().into_owned());
+        fs::create_dir_all(dir)?;
+        let to = unique(dir, &stem, SHARE_EXT);
+        pack(note, &to)?;
+        Ok(to)
+    }
+
+    /// A note as plain Markdown for any other program, into the downloads folder. With pictures it is a folder holding
+    /// the `.md` and an `attachments` folder, so the links go on working; without, just the `.md`.
+    pub fn export_markdown(&self, note: &Path) -> std::io::Result<PathBuf> {
+        Self::markdown_to(note, &share_dir())
+    }
+
+    pub fn markdown_to(note: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+        let text = fs::read_to_string(note)?;
+        let stem = note.file_stem().map_or("Note".to_string(), |s| s.to_string_lossy().into_owned());
+        let base = note.parent().unwrap_or(Path::new("."));
+        let files: Vec<(String, PathBuf)> = attachments_of(&text).into_iter().map(|r| (r.clone(), base.join(&r))).filter(|(_, p)| p.is_file()).collect();
+        fs::create_dir_all(dir)?;
+        if files.is_empty() {
+            let to = unique(dir, &stem, "md");
+            fs::write(&to, text)?;
+            return Ok(to);
+        }
+        let folder = unique(dir, &stem, "");
+        fs::create_dir_all(folder.join("attachments"))?;
+        for (rel, p) in &files {
+            if let Some(name) = rel.strip_prefix(&format!("{ATTACH}/")).filter(|n| !n.contains('/')) {
+                fs::copy(p, folder.join("attachments").join(name))?;
+            }
+        }
+        let to = folder.join(format!("{stem}.md"));
+        fs::write(&to, text.replace(&format!("]({ATTACH}/"), "](attachments/"))?;
+        Ok(to)
+    }
+
+    /// A note as one HTML page that stands alone: its pictures are inside it.
+    pub fn export_html(&self, note: &Path) -> std::io::Result<PathBuf> {
+        Self::html_to(note, &share_dir())
+    }
+
+    pub fn html_to(note: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+        let text = fs::read_to_string(note)?;
+        let stem = note.file_stem().map_or("Note".to_string(), |s| s.to_string_lossy().into_owned());
+        let base = note.parent().unwrap_or(Path::new("."));
+        let inlined = map_attachments(&text, |rel| {
+            let mime = image_mime(rel)?;
+            let bytes = fs::read(base.join(rel)).ok()?;
+            Some(format!("data:{mime};base64,{}", base64(&bytes)))
+        });
+        let body = memrium_markdown::to_html_with(&inlined, &memrium_markdown::Options::github());
+        let title = stem.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+        let page = format!("<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<style>{PAGE_CSS}</style>\n</head>\n<body>\n<main>\n{body}</main>\n</body>\n</html>\n");
+        fs::create_dir_all(dir)?;
+        let to = unique(dir, &stem, "html");
+        fs::write(&to, page)?;
+        Ok(to)
+    }
+
+    /// A note that came from outside (a `.myelmd` somebody sent, or any Markdown file): copied among the notes, and the
+    /// copy's path is given. One that is among the notes already is left where it is.
+    pub fn import(&mut self, file: &Path) -> std::io::Result<PathBuf> {
+        if file.starts_with(&self.root) && is_note(file) {
+            return Ok(file.to_path_buf());
+        }
+        let bytes = fs::read(file)?;
+        let (mut text, pictures) = if bytes.starts_with(b"PK") { unpack(&bytes)? } else { (String::from_utf8_lossy(&bytes).into_owned(), Vec::new()) };
+        let stem = clean_name(&file.file_stem().map_or("Note".to_string(), |s| s.to_string_lossy().into_owned()));
+        fs::create_dir_all(&self.root)?;
+        if !pictures.is_empty() {
+            let dir = self.root.join(ATTACH);
+            fs::create_dir_all(&dir)?;
+            for (name, data) in pictures {
+                let (s, e) = name.rsplit_once('.').map_or((name.as_str(), ""), |(s, e)| (s, e));
+                let to = unique(&dir, s, e);
+                fs::write(&to, data)?;
+                let now = to.file_name().unwrap().to_string_lossy().into_owned();
+                if now != name {
+                    text = text.replace(&format!("]({ATTACH}/{})", link_path(&name)), &format!("]({ATTACH}/{})", link_path(&now)));
+                }
+            }
+        }
+        let to = unique(&self.root, if stem.is_empty() { "Note" } else { &stem }, "md");
+        fs::write(&to, text)?;
+        self.reload();
+        Ok(to)
     }
 
     /// A new empty note in `folder`; returns its path.
@@ -447,6 +571,127 @@ pub fn attachments_of(text: &str) -> Vec<String> {
     out
 }
 
+/// The file inside a `.myelmd`: the note as `note.md` and the pictures and files it links to under `.attachments/`.
+fn pack(note: &Path, to: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let text = fs::read_to_string(note)?;
+    let base = note.parent().unwrap_or(Path::new("."));
+    let bad = |e: zip::result::ZipError| std::io::Error::other(e);
+    let mut zip = zip::ZipWriter::new(fs::File::create(to)?);
+    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    zip.start_file(PACK_NOTE, opts).map_err(bad)?;
+    zip.write_all(text.as_bytes())?;
+    let mut done: Vec<String> = Vec::new();
+    for rel in attachments_of(&text) {
+        let p = base.join(&rel);
+        if done.contains(&rel) || !p.is_file() || rel.contains("..") {
+            continue;
+        }
+        // pictures and sound are packed already: stored as they are
+        zip.start_file(&rel, opts.compression_method(zip::CompressionMethod::Stored)).map_err(bad)?;
+        std::io::copy(&mut fs::File::open(&p)?, &mut zip)?;
+        done.push(rel);
+    }
+    zip.finish().map_err(bad)?;
+    Ok(())
+}
+
+const PACK_NOTE: &str = "note.md";
+
+/// What is inside a `.myelmd`: the text and the `(name, bytes)` of each attachment. Only plain names directly under
+/// `.attachments/` are taken, so a made-up archive cannot write anywhere else.
+fn unpack(bytes: &[u8]) -> std::io::Result<(String, Vec<(String, Vec<u8>)>)> {
+    use std::io::Read;
+    let bad = |e: zip::result::ZipError| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(bad)?;
+    let mut text = None;
+    let mut pictures = Vec::new();
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i).map_err(bad)?;
+        let name = f.name().to_string();
+        let mut data = Vec::new();
+        f.by_ref().take(512 << 20).read_to_end(&mut data)?;
+        if name == PACK_NOTE {
+            text = Some(String::from_utf8_lossy(&data).into_owned());
+        } else if let Some(n) = name.strip_prefix(&format!("{ATTACH}/")) {
+            if !n.is_empty() && !n.contains('/') && !n.contains('\\') && !n.starts_with('.') {
+                pictures.push((n.to_string(), data));
+            }
+        }
+    }
+    let text = text.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "no note in the file"))?;
+    Ok((text, pictures))
+}
+
+/// The note's text with each link into the attachments replaced by what `f` makes of the file's path (`None` = leave).
+fn map_attachments(text: &str, f: impl Fn(&str) -> Option<String>) -> String {
+    let key = format!("]({ATTACH}/");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(&key) {
+        out.push_str(&rest[..i + 2]);
+        let tail = &rest[i + 2..];
+        let end = tail.find(')').unwrap_or(tail.len());
+        match f(&percent_decode(&tail[..end])) {
+            Some(url) => out.push_str(&url),
+            None => out.push_str(&tail[..end]),
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn image_mime(rel: &str) -> Option<&'static str> {
+    let ext = rel.rsplit_once('.')?.1.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        _ => return None,
+    })
+}
+
+fn base64(b: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+const PAGE_CSS: &str = "body{margin:0;font:16px/1.6 system-ui,sans-serif;color:#1d1d1f;background:#fff}main{max-width:46rem;margin:0 auto;padding:2rem 1.2rem}img{max-width:100%}pre,code{font-family:ui-monospace,monospace;background:#f2f2f4;border-radius:5px}code{padding:.1em .3em}pre{padding:.8em 1em;overflow:auto}pre code{padding:0}blockquote{margin:1em 0;padding:0 1em;border-left:3px solid #c8c8cc;color:#555}table{border-collapse:collapse}th,td{border:1px solid #d0d0d4;padding:.3em .7em}hr{border:0;border-top:1px solid #d0d0d4}a{color:#0a64d6}@media(prefers-color-scheme:dark){body{color:#e8e8ea;background:#1c1c1e}pre,code{background:#2a2a2d}blockquote{border-color:#555;color:#aaa}th,td,hr{border-color:#444}a{color:#6cb0ff}}";
+
+/// A picture just saved as PNG (or BMP, TIFF), kept as lossless WebP when that is smaller: same pixels, less to carry in a
+/// file to give away or over the phone link. Gives the path that is left; JPEG and anything that fails stay as they are.
+pub fn smaller_picture(path: &Path) -> PathBuf {
+    use image::ImageEncoder;
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !matches!(ext.as_str(), "png" | "bmp" | "tif" | "tiff") {
+        return path.to_path_buf();
+    }
+    let Ok(img) = image::open(path) else { return path.to_path_buf() };
+    let rgba = img.to_rgba8();
+    let mut out = Vec::new();
+    let encoded = image::codecs::webp::WebPEncoder::new_lossless(&mut out).write_image(rgba.as_raw(), rgba.width(), rgba.height(), image::ExtendedColorType::Rgba8);
+    let old = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let to = path.with_extension("webp");
+    if encoded.is_err() || out.len() as u64 >= old || to.exists() || fs::write(&to, &out).is_err() {
+        return path.to_path_buf();
+    }
+    let _ = fs::remove_file(path);
+    to
+}
+
 /// A name that is safe as a file name (no slashes, not hidden, not too long).
 pub fn clean_name(s: &str) -> String {
     let s: String = s.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '\0' | '\n' | '\r' | '\t') { ' ' } else { c }).collect();
@@ -545,5 +790,83 @@ mod tests {
         assert!(!Store::matches(&n, "rome paris"));
         assert!(Store::matches(&n, "#travel"));
         assert!(!Store::matches(&n, "#trav"));
+    }
+
+    #[test]
+    fn a_note_to_give_away_comes_back_in_as_a_note() {
+        let dir = std::env::temp_dir().join(format!("myelin-share-{}", std::process::id()));
+        let (mine, theirs) = (dir.join("mine"), dir.join("theirs"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&mine).unwrap();
+        fs::create_dir_all(&dir.join("dl")).unwrap();
+        std::env::set_var("XDG_DOWNLOAD_DIR", dir.join("dl"));
+        let mut a = Store::open(mine.clone());
+        let made = a.create("").unwrap();
+        let p = a.save(&made, "# Plan\n- [ ] x\n").unwrap();
+        let sent = a.export(&p).unwrap();
+        assert!(is_shared(&sent) && sent.ends_with("dl/Plan.myelmd"), "{sent:?}");
+        // a second one does not take the first one's name
+        assert!(a.export(&p).unwrap().ends_with("dl/Plan 2.myelmd"));
+        // the other person
+        let mut b = Store::open(theirs.clone());
+        let got = b.import(&sent).unwrap();
+        assert_eq!((got.parent().unwrap(), got.extension().unwrap()), (theirs.as_path(), std::ffi::OsStr::new("md")));
+        assert_eq!(fs::read_to_string(&got).unwrap(), "# Plan\n- [ ] x\n");
+        assert_eq!(b.notes.len(), 1);
+        // one that is among the notes is not copied again
+        assert_eq!(b.import(&got).unwrap(), got);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_note_with_pictures_travels_whole_and_goes_out_as_markdown_or_html() {
+        let dir = std::env::temp_dir().join(format!("myelin-pack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (mine, theirs, out) = (dir.join("mine"), dir.join("theirs"), dir.join("out"));
+        let mut a = Store::open(mine.clone());
+        let png = vec![137u8, 80, 78, 71, 1, 2, 3, 4, 5];
+        let (at, rel) = a.attach_new("", "pic one", "png").unwrap();
+        fs::write(&at, &png).unwrap();
+        let made = a.create("").unwrap();
+        let text = format!("# Trip\n![x]({})\n", link_path(&rel));
+        let p = a.save(&made, &text).unwrap();
+        // the file to give carries both
+        let sent = Store::export_to(&p, &out).unwrap();
+        assert!(fs::read(&sent).unwrap().starts_with(b"PK"));
+        // theirs already has a picture of that name: the new one is renamed and the link follows
+        let mut b = Store::open(theirs.clone());
+        fs::create_dir_all(theirs.join(ATTACH)).unwrap();
+        fs::write(theirs.join(ATTACH).join("pic one.png"), b"other").unwrap();
+        let got = b.import(&sent).unwrap();
+        let got_text = fs::read_to_string(&got).unwrap();
+        assert!(got_text.contains("pic%20one%202.png"), "{got_text}");
+        assert_eq!(fs::read(theirs.join(ATTACH).join("pic one 2.png")).unwrap(), png);
+        assert_eq!(fs::read(theirs.join(ATTACH).join("pic one.png")).unwrap(), b"other");
+        // a made-up archive cannot write outside the attachments
+        assert!(unpack(b"PK not an archive").is_err());
+        // Markdown: a folder with the links following
+        let md = Store::markdown_to(&p, &out).unwrap();
+        assert!(fs::read_to_string(&md).unwrap().contains("](attachments/pic%20one.png)"));
+        assert_eq!(fs::read(md.parent().unwrap().join("attachments/pic one.png")).unwrap(), png);
+        // HTML: stands alone, the picture inside
+        let html = fs::read_to_string(Store::html_to(&p, &out).unwrap()).unwrap();
+        assert!(html.contains(">Trip</h1>") && html.contains("src=\"data:image/png;base64,iVBORwEC"), "{html}");
+        // a note without pictures is a plain .md
+        let plain = a.create("").unwrap();
+        let plain = a.save(&plain, "# Plain\n").unwrap();
+        assert!(Store::markdown_to(&plain, &out).unwrap().extension().unwrap() == "md");
+        // a pasted picture is kept as WebP when that is smaller, with the same pixels
+        let shot = dir.join("shot.png");
+        let img = image::RgbaImage::from_fn(200, 120, |x, y| image::Rgba([(x / 8 * 8) as u8, (y / 6 * 6) as u8, 90, 255]));
+        img.save(&shot).unwrap();
+        let kept = smaller_picture(&shot);
+        assert_eq!(image::open(&kept).unwrap().to_rgba8(), img);
+        assert_eq!(kept.extension().unwrap() == "webp", !shot.exists());
+        let jpg = dir.join("photo.jpg");
+        fs::write(&jpg, b"not really").unwrap();
+        assert_eq!(smaller_picture(&jpg), jpg);
+        assert_eq!(base64(b"Ma"), "TWE=");
+        assert_eq!(base64(b"M"), "TQ==");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
